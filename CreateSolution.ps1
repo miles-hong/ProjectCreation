@@ -1,13 +1,68 @@
-# 1. Setup Names and Paths
-$SolutionName = "CleanArchitectureApp"
+param(
+    [string]$SolutionName = "CleanArchitectureApp",
+    [switch]$Force,
+    [switch]$NoRestore
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
 $SlnxPath = "$SolutionName.slnx"
+$SrcPath = 'src'
+$ArtifactsPath = 'artifacts'
 
-Write-Host "--- Initializing Clean Architecture (.NET 10 + CPM Fix) ---" -ForegroundColor Cyan
+function Write-Step {
+    param(
+        [string]$Message,
+        [ConsoleColor]$Color = [ConsoleColor]::Cyan
+    )
+    Write-Host $Message -ForegroundColor $Color
+}
 
-# 2. Create Folders
-New-Item -ItemType Directory -Path "src", "artifacts" -Force | Out-Null
+function Safe-OutFile {
+    param(
+        [string]$Path,
+        [string]$Content
+    )
+    $directory = Split-Path -Path $Path
+    if ($directory -and -not (Test-Path $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    $Content | Out-File -FilePath $Path -Encoding utf8 -Force
+}
 
-# 3. Create Directory.Build.props
+Write-Step "--- Initializing Clean Architecture (.NET 10 + CPM Fix) ---"
+
+if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+    throw 'The .NET CLI is not available on PATH. Install .NET SDK 10 or later and try again.'
+}
+
+$projectFolders = @(
+    "$SrcPath/Domain",
+    "$SrcPath/Application",
+    "$SrcPath/Infrastructure",
+    "$SrcPath/Contracts",
+    "$SrcPath/Api",
+    "$SrcPath/Web"
+)
+
+if ($Force) {
+    Write-Step 'Force mode enabled: removing existing artifacts and folders...' ([ConsoleColor]::Yellow)
+    foreach ($folder in $projectFolders + @($ArtifactsPath)) {
+        if (Test-Path $folder) {
+            Remove-Item -Path $folder -Recurse -Force
+        }
+    }
+
+    foreach ($file in @('Directory.Build.props', 'Directory.Packages.props', $SlnxPath)) {
+        if (Test-Path $file) {
+            Remove-Item -Path $file -Force
+        }
+    }
+}
+
+New-Item -ItemType Directory -Path $SrcPath, $ArtifactsPath -Force | Out-Null
+
 $buildProps = @"
 <Project>
   <PropertyGroup>
@@ -15,9 +70,8 @@ $buildProps = @"
   </PropertyGroup>
 </Project>
 "@
-$buildProps | Out-File -FilePath "Directory.Build.props" -Encoding utf8
+Safe-OutFile 'Directory.Build.props' $buildProps
 
-# 4. Create Directory.Packages.props (Verified .NET 10.0.5 Versions)
 $packageProps = @"
 <Project>
   <PropertyGroup>
@@ -38,40 +92,57 @@ $packageProps = @"
   </ItemGroup>
 </Project>
 "@
-$packageProps | Out-File -FilePath "Directory.Packages.props" -Encoding utf8
+Safe-OutFile 'Directory.Packages.props' $packageProps
 
-# 5. Create Projects
-dotnet new classlib -o "src/Domain"
-dotnet new classlib -o "src/Application"
-dotnet new classlib -o "src/Infrastructure"
-dotnet new classlib -o "src/Contracts"
-dotnet new webapi -o "src/Api"
-dotnet new blazorwasm -o "src/Web"
+Write-Step 'Creating projects...' ([ConsoleColor]::Yellow)
 
-# 6. Project References
-dotnet add "src/Application/Application.csproj" reference "src/Domain/Domain.csproj" "src/Contracts/Contracts.csproj"
-dotnet add "src/Infrastructure/Infrastructure.csproj" reference "src/Application/Application.csproj"
-dotnet add "src/Api/Api.csproj" reference "src/Application/Application.csproj" "src/Infrastructure/Infrastructure.csproj"
-dotnet add "src/Web/Web.csproj" reference "src/Contracts/Contracts.csproj"
+$projects = @(
+    @{ Path = "$SrcPath/Domain"; Template = 'classlib' },
+    @{ Path = "$SrcPath/Application"; Template = 'classlib' },
+    @{ Path = "$SrcPath/Infrastructure"; Template = 'classlib' },
+    @{ Path = "$SrcPath/Contracts"; Template = 'classlib' },
+    @{ Path = "$SrcPath/Api"; Template = 'webapi' },
+    @{ Path = "$SrcPath/Web"; Template = 'blazorwasm' }
+)
 
-# 7. CRITICAL FIX: Remove hardcoded versions from .csproj files
-Write-Host "Cleaning hardcoded versions for CPM compliance..." -ForegroundColor Yellow
-Get-ChildItem -Path "src" -Filter "*.csproj" -Recurse | ForEach-Object {
-    $content = Get-Content $_.FullName
-    # This regex removes Version="x.x.x" while keeping the rest of the PackageReference
-    $content = $content -replace 'Version="[^"]*"', ''
-    $content | Set-Content $_.FullName
+foreach ($project in $projects) {
+    dotnet new $project.Template -o $project.Path --no-restore
 }
 
-# 8. Add remaining packages (Now safe for CPM)
-dotnet add "src/Application/Application.csproj" package MediatR
-dotnet add "src/Application/Application.csproj" package FluentValidation.DependencyInjectionExtensions
-dotnet add "src/Application/Application.csproj" package AutoMapper
-dotnet add "src/Infrastructure/Infrastructure.csproj" package Microsoft.EntityFrameworkCore.SqlServer
-dotnet add "src/Infrastructure/Infrastructure.csproj" package Microsoft.EntityFrameworkCore.Tools
-dotnet add "src/Api/Api.csproj" package Swashbuckle.AspNetCore
+Write-Step 'Adding project references...' ([ConsoleColor]::Yellow)
 
-# 9. Scaffolding & SLNX Generation
+dotnet add "$SrcPath/Application/Application.csproj" reference "$SrcPath/Domain/Domain.csproj" "$SrcPath/Contracts/Contracts.csproj"
+dotnet add "$SrcPath/Infrastructure/Infrastructure.csproj" reference "$SrcPath/Application/Application.csproj"
+dotnet add "$SrcPath/Api/Api.csproj" reference "$SrcPath/Application/Application.csproj" "$SrcPath/Infrastructure/Infrastructure.csproj"
+dotnet add "$SrcPath/Web/Web.csproj" reference "$SrcPath/Contracts/Contracts.csproj"
+
+Write-Step 'Removing hardcoded PackageReference versions for CPM compliance...' ([ConsoleColor]::Yellow)
+Get-ChildItem -Path $SrcPath -Filter '*.csproj' -Recurse | ForEach-Object {
+    $content = Get-Content -Raw -Path $_.FullName
+    $updated = $content -replace '(?<=<PackageReference[^>]*?)\s+Version="[^"]*"', ''
+    if ($updated -ne $content) {
+        $updated | Set-Content -Path $_.FullName -Encoding utf8
+    }
+}
+
+Write-Step 'Adding package references without version pinning...' ([ConsoleColor]::Yellow)
+
+dotnet add "$SrcPath/Application/Application.csproj" package MediatR --no-restore
+dotnet add "$SrcPath/Application/Application.csproj" package FluentValidation.DependencyInjectionExtensions --no-restore
+dotnet add "$SrcPath/Application/Application.csproj" package AutoMapper --no-restore
+dotnet add "$SrcPath/Infrastructure/Infrastructure.csproj" package Microsoft.EntityFrameworkCore.SqlServer --no-restore
+dotnet add "$SrcPath/Infrastructure/Infrastructure.csproj" package Microsoft.EntityFrameworkCore.Tools --no-restore
+dotnet add "$SrcPath/Api/Api.csproj" package Swashbuckle.AspNetCore --no-restore
+
+Write-Step 'Stripping package reference Version attributes for CPM compatibility...' ([ConsoleColor]::Yellow)
+Get-ChildItem -Path $SrcPath -Filter '*.csproj' -Recurse | ForEach-Object {
+    $content = Get-Content -Raw -Path $_.FullName
+    $updated = $content -replace '(?<=<PackageReference[^>]*?)\s+Version="[^"]*"', ''
+    if ($updated -ne $content) {
+        $updated | Set-Content -Path $_.FullName -Encoding utf8
+    }
+}
+
 $slnxContent = @"
 <Solution>
   <Folder Name="/src/">
@@ -84,9 +155,13 @@ $slnxContent = @"
   </Folder>
 </Solution>
 "@
-$slnxContent | Out-File -FilePath $SlnxPath -Encoding utf8
+Safe-OutFile $SlnxPath $slnxContent
 
-# 10. Cleanup default files
-Get-ChildItem -Path "src" -Filter "Class1.cs" -Recurse | Remove-Item
+Get-ChildItem -Path $SrcPath -Filter 'Class1.cs' -Recurse | Remove-Item -Force
 
-Write-Host "--- Fixed! You can now run 'dotnet build' successfully. ---" -ForegroundColor Green
+if (-not $NoRestore) {
+    Write-Step 'Restoring packages...' ([ConsoleColor]::Yellow)
+    dotnet restore
+}
+
+Write-Step '--- Fixed! Run "dotnet build" to verify. ---' ([ConsoleColor]::Green)
